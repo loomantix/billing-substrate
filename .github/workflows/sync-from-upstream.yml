@@ -146,6 +146,14 @@ jobs:
         with:
           app-id: ${{ secrets.LOOM_OSS_BOT_APP_ID }}
           private-key: ${{ secrets.LOOM_OSS_BOT_APP_PRIVATE_KEY }}
+          # Narrow the installation token to what this job uses: `contents`
+          # for the branch + signed commit, `pull-requests` for the gh calls
+          # below, `workflows` because the synced surface includes a file
+          # under .github/workflows/. Without these the token carries every
+          # permission the App installation holds.
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
 
       - name: Checkout consumer repo (for vendored scripts only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
