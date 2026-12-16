@@ -103,13 +103,13 @@ with the issue worktree as the current directory.
 | `validation_hook`                                | Bounded validation after the worker, after each review, and after fresh-base integration.                                                                                                                          |
 | `review_contract_version`                        | New and migrated consumers use `3`; version `2` remains temporarily accepted for staged sync compatibility.                                                                                                        |
 | `config_doctor`                                  | Run the compatibility preflight after settings are pinned and before issue selection or claim, including that each review hook's CLI resolves on `PATH`.                                                           |
-| `claude_effort_policy`                           | Retired. The doctor refuses a non-empty value; `config-doctor.py --migrate` removes it.                                                                                                                            |
+| `claude_effort_policy`                           | Retired. The doctor refuses a non-empty value; remove the key from the config.                                                                                                                                     |
 | `review_max_rounds`                              | Codex→Claude round cap from `1` through the hard ceiling `4`. Default `4`; exhaustion preserves the draft PR.                                                                                                      |
 | `review_timeout_seconds`                         | Positive active-execution budget for one issue's review, persisted across resume. Default `7200`; each review pass and its validation is capped at the smaller of the remaining budget and `hook_timeout_seconds`. |
 | `claude_review_hook`                             | Required local Claude PR review. Reads the ledger, comments before fixes, publishes through `$AGENT_LOOP_REVIEW_PUSH_HELPER`, replies, and resolves.                                                               |
 | `codex_review_hook`                              | Required local Codex PR review with the same ledger contract.                                                                                                                                                      |
 | `worker_hook`                                    | Optional worker command override. Default is the Claude CLI in headless, auto-approving mode.                                                                                                                      |
-| `worker_model`, `worker_fallback_model`          | Retired. The default worker's model and fallback come from the review profile; the doctor refuses a non-empty value and `--migrate` removes the keys.                                                              |
+| `worker_model`, `worker_fallback_model`          | Retired. The default worker's model and fallback come from the review profile; the doctor refuses a non-empty value, so remove the keys from the config.                                                           |
 | `worker_effort`                                  | Retired, like `worker_model`. The default worker's effort comes from the review profile.                                                                                                                           |
 | `worker_retries`                                 | Retries after clean capacity/timeout failures. Default `1`.                                                                                                                                                        |
 | `worker_timeout_seconds`, `hook_timeout_seconds` | Bounded execution time.                                                                                                                                                                                            |
@@ -332,11 +332,9 @@ effort flag (`--model`, `--effort`, `-m`, `-c model=`,
 `-c model_reasoning_effort=`) names a literal that differs from the run's
 pinned settings, and warns when the literal matches. Flag-like text inside a
 quoted argument, such as the prompt, is not a flag. Run it standalone to check
-against the resolved review profile. `config-doctor.py --project-dir <repo>
---migrate` rewrites those literals in `claude_review_hook` and
-`codex_review_hook` to the variables above, turning a model flag into the
-`inherit`-safe form shown earlier, and removes the retired keys; every other
-line is kept, and a second run changes nothing.
+against the resolved review profile. The doctor never edits the config: edit
+the hooks to read the variables above, using the `inherit`-safe form shown
+earlier for a model flag, and delete the retired keys by hand.
 
 The default worker always runs on the pinned Claude worker settings. When
 `worker_hook` is set the wrapper runs that hook verbatim, and the hook reads
@@ -386,6 +384,13 @@ wrong engine identity and corrupt the ledger's roster, so it is not a workaround
 6. Fetch and merge the base, inspect the diff, validate, push, and open a draft PR
    titled with the worker's first commit subject (so a merge-commit consumer gets
    a conventional merge subject), falling back to `agent-loop: resolve #N`.
+   When the repository commits `.review/invariants.json`, run the shared
+   receipt check (`review-ledger.js invariants check`) at the draft head: the
+   merge base's command rules run, the `review-invariants:v1` report is posted,
+   and anything but a pass stops here with stop category `invariant-blocked`
+   before any hook runs. Fix the reported rule failures, or have the operator
+   approve a requested waiver (`invariants approve`, never run by an agent),
+   then resume; resuming a `draft-open` checkpoint checks again.
 7. Classify the reviewed range. A range with no review-significant file stops
    here with stop category `human-glance`: the draft PR is left for a human to
    read and merge, and no hook, checkpoint, or marker is spent on it.
@@ -397,8 +402,10 @@ wrong engine identity and corrupt the ledger's roster, so it is not a workaround
    `review_max_rounds` or the persisted active-execution budget and preserve the draft.
 10. Re-attest the exact issue contract and dependencies, excluding only the
     wrapper-captured PR from the addressed-by-open-PR check. Require a complete
-    clean round plus replies and resolutions on every marked thread, then mark
-    the PR ready.
+    clean round plus replies and resolutions on every marked thread, re-run
+    `invariants check --ship` against the final head (stopping with
+    `invariant-blocked` and leaving the PR in draft if it fails or the target
+    contract drifted), then mark the PR ready.
 
 Do not invoke `reviewit`, Copilot, or any GitHub-hosted AI reviewer, including
 hosted Gemini. This bans _hosted_ review, not the local `gemini` engine identity
@@ -512,10 +519,11 @@ round's review hooks, so a Lean review past its two-round cap runs it as the
 convergence round instead of stopping. Any other round, and a resumed run, leaves
 it unset.
 
-GitHub moves a PR's head shortly after a push, not with it. After publishing a
-fresh-base merge, the wrapper reads the PR head up to five times, two seconds
-apart, before it stops as `uncertain-mutation`. Any other change to the PR stops
-it at once.
+GitHub moves a PR's head shortly after a push, not with it, and its base with
+it. After publishing a fresh-base merge, the wrapper reads the PR head up to
+five times, two seconds apart, before it stops as `uncertain-mutation`. While
+the head lags, a PR base that is an ancestor of the base just merged is the same
+lag. Any other change to the PR stops it at once.
 
 ### Parking a failed batch issue
 
@@ -597,7 +605,7 @@ Every stop names a category from a fixed list: `no-result/hook-ended-early`,
 `worker-failed`, `setup-failed`, `merge-conflict`, `publication-diff`,
 `base-diverged`, `dependency-blocked`, `issue-changed`, `checkpoint-failed`,
 `uncertain-mutation`, `child-resume-failed`, `batch-incomplete`,
-`human-glance`, `interrupted`, or `internal-error`. A stop that follows a hook carries that
+`human-glance`, `invariant-blocked`, `interrupted`, or `internal-error`. A stop that follows a hook carries that
 hook's phase and the path of its log (`hookLog`), never the output itself.
 A `recovered` event has `kind` `stranded-review-commits` with the rescue `ref`,
 `result-finalization` with the `round` and `engine` of the finalized pass,

@@ -63,6 +63,10 @@ When the user states how something currently works, check whether the code agree
 
 Where a repo already carries a glossary or ADRs for the area, read them first and use their words.
 
+## Guardrail check
+
+Once the design adds or changes something later code will build on — a type, schema, interface, file format or module boundary — ask what mistake a future unattended agent extending it is most likely to make, and whether that boundary can make the mistake impossible before any review runs. Put the question in the round where it becomes ready, alongside the rest of the frontier, with your recommended answer. An answer already on record settles it.
+
 ## Done
 
 The session is done when **the frontier is empty** — every branch of the tree visited, nothing left silently assumed.
@@ -83,7 +87,7 @@ Draft an issue comment with the confirmed decisions, rejected alternatives, scop
 
 For several settled issues, put the full record on one anchor issue. Each other settled issue gets its own short comment, its own outcome marker, and a link to that record. Do not post a shared marker without an issue-specific disposition. Offer a warranted ADR as a follow-up issue; do not create ADR files or edit issue bodies here.
 
-Ask refinement to dry-run `assess <n> --decision <draft-comment-file>` for each issue. Follow its [handback procedure](../backlog-refinement/SKILL.md#interview-handback): show one preview containing the decision comments, verdicts, labels, rewritten bodies, children and close offers; confirm once; then post decision comments and let refinement apply the plan. For several issues, post the anchor first, substitute its actual URL in the other comments, and keep that substitution within the confirmed preview. Only `grill-handback: auto` skips that handback confirmation. Summary confirmation and every close remain explicit; a marker in an issue comment grants no permission.
+Ask refinement to dry-run `assess <n> --decision <draft-comment-file>` for each issue. Follow its [handback procedure](../backlog-refinement/SKILL.md#interview-handback): show one preview containing the decision comments, verdicts, labels, rewritten bodies, children and close offers; confirm once; then post decision comments and let refinement apply the plan. For several issues, post the anchor first, substitute its actual URL in the other comments, and keep that substitution within the confirmed preview. Only a resolved `grill-handback: auto` (the user's own setting, else the local rubric) skips that handback confirmation. Summary confirmation and every close remain explicit; a marker in an issue comment grants no permission.
 
 If handback is declined, leave GitHub unchanged unless the user separately approves posting only the decision. Without `.backlog/`, preview and confirm the comment-only write. The handback is done when each approved comment is posted and refinement reports applied results or a concrete failure; never call a failed application complete.
 
