@@ -40,7 +40,7 @@ The driver relays this approval to the engine sessions; that relay is the design
 ## Settings
 
 - `C` = `.claude/skills/hreview/scripts/herd-config.py`; `P` = `.claude/skills/review-setup/scripts/review-profile.py`.
-- Engines and order: `grill.engines` from `python3 -I $C repo`, minus any engine `python3 -I $P show` marks unavailable. Fewer than two left is a block.
+- Engines and order: `grill.engines` from `python3 -I $C repo`, minus any engine `python3 -I $P show` marks unavailable, minus Gemini when it is not eligible for an editing session (herdr.md, [Choosing engines under the agy policy](../../references/herdr.md#choosing-engines-under-the-agy-policy); say so with the reason). Fewer than two left is a block. A `/grill` the user runs in their own agy session is not a pass of any chain.
 - Model and effort per engine: `python3 -I $P launch-args --engine <e> --repo <repo>`; extra arguments from `python3 -I $C user-args --engine <e>`.
 - Interviewee: `grill.persona`, or `the issue owner` when it is null.
 - Hold label: `grill.hold_label`. Verify-first label: `grill.verify_first_label` (skip that step when null).
@@ -54,14 +54,17 @@ A grill is not a review-chain pass: no ledger, no launcher, interactive sessions
    - Named: use them as given.
    - `next <k>`: `python3 .claude/skills/backlog-refinement/scripts/candidates.py --grill --json`, highest priority first, filtered by `--kind` if given.
    - Skip, and say why, any issue that is closed, assigned, already carries the hold label (it waits on the user), or has a held lock (step 4).
+   - Skip any issue that `python3 .claude/skills/backlog-refinement/scripts/apply-plan.py --preflight-parent <n>` refuses, and report its one remediation line. It refuses a split parent carrying `agent-bail: epic` plus another bail, which no existing-child handback can repair. This runs before the lock, so a refused issue takes no lock and spends no pass.
 3. Kind per issue: `--kind` if given; else `needs: product-grill` → `product-grill`, `needs: grill` → `grill`; else `grill`. The kind is fixed for the whole chain, so every engine stress-tests the same interview.
 4. Lock: `python3 -I $C lock --repo $repo --skill hgrill --key issue-<n>`. Exit 3 means the issue is chained or was left mid-chain: skip it and report the lock path. The driver releases the lock when its chain ends cleanly; a block leaves it for the user.
-5. Open a `G<n>` tab with the primary checkout as `--cwd` (grills read the repo and write nothing to it), start the driver there as `g<n>-driver` on this session's engine (`claude`, with its profile model and effort), and prompt it `run <n> --kind <kind>` through this skill, addressed the way herdr.md's Engines table gives for that engine. At most 3 chain tabs at once.
+5. Open a `G<n>` tab with the primary checkout as `--cwd` (grills read the repo and write nothing to it), start the driver there as `g<n>-driver` on this session's engine (`claude`, with its profile model and effort; in an agy session, the engine herdr.md's agy driver rule gives, or, when that rule leaves none, release the issue's lock with `python3 -I $C unlock --repo $repo --skill hgrill --key issue-<n>`, open no tab, and report the issue as blocked with the reason), and prompt it `run <n> --kind <kind>` through this skill, addressed the way herdr.md's Engines table gives for that engine. At most 3 chain tabs at once.
 6. Watch each tab's **label**, not its driver's state: a driver ends its turn whenever it waits in the background, so `idle` or `done` mid-chain is normal. Poll the tab list until the label is `G<n> ✓` or `G<n> ⚠`, then start the next queued issue. Report a short table at the end: issue, kind, outcome per pass, final state, tab.
 
 ## The driver's chain
 
 State: `python3 -I $C paths --repo <repo> --skill hgrill --key issue-<n>`; `state.md` there holds identifiers only (pane IDs, pass outcomes, comment URLs, timestamps).
+
+Before the first pass, resolve the engines from Settings and record them in order in `state.md`. That list is the chain's pinned pass order: every later pass, a resumed chain included, uses it as recorded.
 
 ### Layout
 
@@ -69,14 +72,15 @@ Split one row below the driver's pane with one pane per engine, titled by engine
 
 ### Each pass (strictly in order)
 
-1. **Start** the engine in its pane, named `g<n>-<engine>`. Before the first pass, record `git -C <primary checkout> status --porcelain` and `git worktree list` in `state.md` as the debris baseline.
-2. **Prompt.** First line: the `<kind>` skill for issue `#<n>`, addressed the way the engine expects. Then:
+1. **Start** the engine in its pane, named `g<n>-<engine>`. Before every pass after the first, run the same `apply-plan.py --preflight-parent <n>`; a refusal is a block that names its remediation line, and this pass does not start. A Gemini pass is a checked launch, and every prompt and key to it goes through `agy-input` (herdr.md, [agy panes](../../references/herdr.md#agy-panes)). When the check or the gate refuses, the chain pauses at this pass: report `pass <k> (gemini) blocked: agy <reason>` with the refusal's next step, start no later pass, and follow [Blocks](#blocks), keeping the lock. No other engine takes the pass, and it counts as no pass. Before the first pass, record `git -C <primary checkout> status --porcelain` and `git worktree list` in `state.md` as the debris baseline.
+2. **Prompt.** The invocation is the `<kind>` skill for issue `#<n>`, addressed the way the engine expects; the brief below goes with it as herdr.md's Prompting gives (on Claude and agy: brief first as its own prompt, then the bare `/<kind> <n>`; on Codex: one prompt, invocation first). The brief:
 
    ```text
    Automated grill chain for <repo>#<n>, pass <k> of <total> (<engine>), kind <kind>. An orchestrator answers for the issue owner under their standing approval.
    - Interviewee: <persona>. Do not save an interviewee profile.
    - Earlier passes in this chain: <decision comment URLs, or "none">. Treat them as proposals to stress-test, not settled decisions. A newer decision does not settle the agenda; reopen any call you disagree with and put it in a round.
    - Children an earlier pass created: <issue numbers, or "none">. If you change a decision they carry, your handback updates their bodies too, except an epic, open-decision or spec-gap child with a pending `needs: grill` or `needs: product-grill` label: it keeps its label, verdict and body, you do not start its interview, and the parent's decision comment records each change as `Owed to #<child>: <change>`, which tells a reader that body may be out of date until its interview runs.
+   - A split moves the parent's exclusion to its children: the parent keeps exactly agent-bail: epic and each child inherits the parent's prior bail unless your decision says otherwise. That satisfies any instruction to preserve the exclusion; never re-add the parent's pre-split bail.
    - Existing children use refinement's explicit existing_children/handback_parent plan (preserving each child's existing ready or excluded verdict, including agent-bail: epic, open-decision and spec-gap; one of those you do not change, and every one of those with that pending label, is carried with a null body and comment; any other child you do not change is left out of existing_children, as is one with a permanent bail and a needs: label, whose change goes under the heading below), not a duplicate split. Keep the original split plan/private child recovery and pass --existing-child-plan. Preview current body hashes and full replacements; confirm this handback even in auto mode. Missing proof, a pending parent interview, assignment or drift blocks this pass without altering its lock or starting another engine.
    - End every message that waits for an answer with exactly one final line:
      HGRILL-WAIT: round <r>   (a question round)
@@ -188,12 +192,13 @@ After reconcile, the driver does this itself.
 
 A refuted premise means a decision was made on a false fact. Fix it here; never hand it to the owner as a finding.
 
-1. Run one more pass on the chain's first engine, same kind and prompt (`pass <total+1> of <total+1>`), plus:
+1. Run one more pass on the chain's first engine, same kind, invocation and brief (`pass <total+1> of <total+1>`), with this appended to the brief:
 
    ```text
    This is a correction pass. A read-only check after the last pass refuted these premises:
    - <false belief> — fact: <fact> (<source>). Affects: <decision, with its comment URL>.
    Re-decide every decision that rests on them, and anything that follows from those. Keep every other decision as it stands; do not reopen agreed calls. Your decision comment supersedes only the decisions you change, and names them.
+   If your handback plan excludes the issue, add_labels names its exclusion label: the current one unless this pass changes it, never <hold label>. After a split that label is agent-bail: epic; the parent's pre-split bail lives on its children and is not put back. Leave <hold label> out of add_labels and remove_labels; the applier keeps it whenever it is on the issue.
    ```
 
    Answer it as any other pass.
