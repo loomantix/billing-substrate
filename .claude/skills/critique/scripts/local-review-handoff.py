@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,13 @@ from urllib.parse import quote
 
 
 CURRENT_ACTOR: str | None = None
+# The forge the ledger helper resolves for this repository (ADR 0022), read once.
+FORGE_KIND: str | None = None
+# Default hosts, for the cheap pre-check only; the ledger helper owns resolution.
+FORGE_DEFAULT_HOSTS = {
+    "github": "github.com",
+    "gitlab": "gitlab.com",
+}
 # Set when the PR this command names is in silent mode: every gh call then goes
 # through the ledger helper's silent runner, which keeps the ledger local.
 SILENT_SCOPE: tuple[str, int] | None = None
@@ -27,7 +35,7 @@ SILENT_FORCE_ENV = "ACTIVELOOM_REVIEW_SILENT"
 RESTART_V1_RE = re.compile(
     r"<!-- local-review-restart:v1 source=(?P<source>autonomy-policy|user-approval) "
     r"id=(?P<id>[0-9a-f]{16}) policy-sha256=(?P<policy_sha256>[0-9a-f]{64}|none) "
-    r"repo=(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+) pr=(?P<pr>[1-9][0-9]*) "
+    r"repo=(?P<repo>[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+) pr=(?P<pr>[1-9][0-9]*) "
     r"head=(?P<head>[0-9a-f]{40}) ended-run=(?P<ended_run_id>[0-9a-f]{64}|none) "
     r"ended-outcome=(?P<ended_outcome>converged|exhausted|aborted|transitioned|none) "
     r"budget-used=(?P<budget_used>[0-9]+|none) -->"
@@ -41,6 +49,9 @@ TIER_CAPS = {"lean": 2, "deep": 4}
 # changed file GitHub returns without a patch, needs a recorded scope decision.
 SCOPE_BEHAVIOUR_COMMIT_LIMIT = 6
 SCOPE_DECISIONS = ("keep", "split")
+# Who made the decision. A `keep` grants no rounds and no restart, so the
+# herder may decide it; the marker records the decider for later audit.
+SCOPE_DECIDERS = ("user", "herder")
 BEHAVIOUR_COMMIT_RE = re.compile(r"(?:feat|fix|perf)(?:\([^)\n]*\))?!?:")
 HANDOFF_V1_RE = re.compile(
     r"^<!-- local-review-handoff:v1 "
@@ -127,6 +138,78 @@ def _ledger_helper() -> str:
     return str(Path(__file__).with_name("review-ledger.js"))
 
 
+def _ledger_json(
+    args: list[str], *, cwd: Path | None = None, timeout: float | None = None
+) -> Any:
+    """Run one ledger helper command and return its JSON output."""
+    result = subprocess.run(
+        ["node", _ledger_helper(), *args],
+        capture_output=True, text=True, check=False, cwd=cwd, timeout=timeout,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "no diagnostic returned"
+        _fail(f"ledger helper command failed: {detail}")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise HandoffError("the ledger helper returned invalid JSON") from error
+
+
+def _may_be_gitlab(cwd: Path | None = None) -> bool:
+    """Cheap pre-check: False only when nothing could select GitLab.
+
+    The ledger helper owns forge resolution. It reads `forge:` from the
+    repository config and otherwise checks whether `origin` is on the default
+    GitLab host, so a config that never mentions `forge` with any other origin
+    is GitHub and needs no helper call.
+    """
+    root = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True, text=True, check=False, cwd=cwd,
+    )
+    if root.returncode != 0:
+        return True
+    config = Path(root.stdout.strip()) / ".activeloom-config.yml"
+    try:
+        if "forge" in config.read_text(encoding="utf-8"):
+            return True
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeError):
+        return True
+    origin = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        capture_output=True, text=True, check=False, cwd=cwd,
+    )
+    return origin.returncode == 0 and FORGE_DEFAULT_HOSTS["gitlab"] in origin.stdout.lower()
+
+
+def _forge_kind_at(cwd: Path, *, timeout: float | None = None) -> str:
+    """Resolve the forge kind for a specific checkout without mutating CWD cache."""
+    if not _may_be_gitlab(cwd=cwd):
+        return "github"
+    forge = _ledger_json(["forge"], cwd=cwd, timeout=timeout)
+    kind = forge.get("kind") if isinstance(forge, dict) else None
+    if kind not in ("github", "gitlab"):
+        _fail("the ledger helper resolved an unknown forge")
+    return kind
+
+
+def _on_gitlab() -> bool:
+    """True when the ledger helper resolves this repository to GitLab."""
+    global FORGE_KIND
+    if FORGE_KIND is None:
+        if not _may_be_gitlab():
+            FORGE_KIND = "github"
+        else:
+            forge = _ledger_json(["forge"])
+            kind = forge.get("kind") if isinstance(forge, dict) else None
+            if kind not in ("github", "gitlab"):
+                _fail("the ledger helper resolved an unknown forge")
+            FORGE_KIND = kind
+    return FORGE_KIND == "gitlab"
+
+
 def _silent_pattern_matches(pattern: str, repo: str) -> bool:
     """Mirror of the ledger helper's matcher; tests/fixtures/silent-globs.json pins both."""
     value, target = pattern.lower(), repo.lower()
@@ -190,6 +273,10 @@ def _enter_silent_scope(args: argparse.Namespace) -> None:
         if result.returncode != 0:
             _fail(f"could not pin silent mode: {result.stderr.strip() or 'no diagnostic'}")
     if explicit or _silent_pinned(repo, pr) or _profile_says_silent(repo):
+        # The ledger helper refuses `silent-pin` on GitLab; this covers a
+        # profile, environment or earlier pin selecting silent mode.
+        if _on_gitlab():
+            _fail("silent mode is not available on GitLab yet; stop and report this refusal")
         SILENT_SCOPE = (repo, pr)
 
 
@@ -225,9 +312,14 @@ def _json_output(args: list[str], payload: dict[str, Any] | None = None) -> Any:
 def _current_actor() -> str:
     global CURRENT_ACTOR
     if CURRENT_ACTOR is None:
-        actor = _run_gh(["api", "user", "--jq", ".login"]).strip()
+        if _on_gitlab():
+            who = _ledger_json(["whoami"])
+            login = who.get("login") if isinstance(who, dict) else None
+            actor = login if isinstance(login, str) else ""
+        else:
+            actor = _run_gh(["api", "user", "--jq", ".login"]).strip()
         if not actor:
-            _fail("could not resolve the authenticated GitHub actor")
+            _fail("could not resolve the authenticated forge actor")
         CURRENT_ACTOR = actor
     return CURRENT_ACTOR
 
@@ -244,16 +336,22 @@ def _flatten_pages(value: Any, label: str = "PR-comment") -> list[dict[str, Any]
 
 
 def _actor_comments(repo: str, pr: int) -> list[dict[str, Any]]:
-    rows = _flatten_pages(
-        _json_output(
-            [
-                "api",
-                "--paginate",
-                "--slurp",
-                f"repos/{repo}/issues/{pr}/comments?per_page=100",
-            ]
+    if _on_gitlab():
+        # The helper returns general MR notes only: never system, internal or
+        # diff notes, and never a marker note of this actor that was edited.
+        notes = _ledger_json(["mr-notes", "--repo", repo, "--pr", str(pr)])
+        rows = _flatten_pages([notes], "MR-note")
+    else:
+        rows = _flatten_pages(
+            _json_output(
+                [
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    f"repos/{repo}/issues/{pr}/comments?per_page=100",
+                ]
+            )
         )
-    )
     actor = _current_actor()
     return [
         row
@@ -295,6 +393,13 @@ def _issue_comments(repo: str, pr: int) -> list[dict[str, Any]]:
 
 
 def _verify_live_head(repo: str, pr: int, expected_head: str) -> None:
+    if _on_gitlab():
+        view = _ledger_json(["mr-view", "--repo", repo, "--pr", str(pr)])
+        head = view.get("head") if isinstance(view, dict) else None
+        actual = head if isinstance(head, str) else ""
+        if actual != expected_head:
+            _fail(f"MR head mismatch: expected {expected_head}, found {actual or '<empty>'}")
+        return
     actual = _run_gh(
         [
             "pr",
@@ -388,6 +493,12 @@ def _classic_signatures_required(repo: str, base_ref: str) -> bool:
 
 def _verify_signed_pr_history(repo: str, pr: int, expected_head: str) -> None:
     """Require GitHub to verify every commit currently introduced by the PR."""
+    if _on_gitlab():
+        # GitLab enforces its signed-commit rule ("Reject unsigned commits", a
+        # paid push rule) when the commit is pushed, not on the merge request,
+        # so there is no per-MR verification to repeat here. Verifying it
+        # independently belongs with the paid gates (Phase 2).
+        return
     pull = _json_output(["api", f"repos/{repo}/pulls/{pr}"])
     if not isinstance(pull, dict):
         _fail("GitHub returned malformed pull-request metadata")
@@ -499,9 +610,13 @@ def _post_issue_comment(repo: str, pr: int, marker: str, body: str, *, lifecycle
     replayed = comment_id is not None
     if comment_id is None:
         try:
-            response = _json_output(
-                ["api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments"],
-                {"body": body},
+            response = (
+                _post_gitlab_note(repo, pr, body)
+                if _on_gitlab()
+                else _json_output(
+                    ["api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments"],
+                    {"body": body},
+                )
             )
             if not isinstance(response, dict) or not isinstance(
                 response.get("id"), int
@@ -513,7 +628,7 @@ def _post_issue_comment(repo: str, pr: int, marker: str, body: str, *, lifecycle
             if comment_id is None:
                 raise
             replayed = True
-    _verify_issue_comment(repo, comment_id, body)
+    _verify_issue_comment(repo, comment_id, body, pr)
     if _matching_body(read(repo, pr), marker, body) != comment_id:
         _fail("comment idempotency key did not resolve to the posted comment")
     return comment_id, replayed
@@ -664,6 +779,78 @@ def _run_end(rows: list[dict[str, Any]], run_id: str) -> dict[str, Any] | None:
     return matches[0] if matches else None
 
 
+DERIVED_MANIFEST = ".review/derived-artifacts.json"
+
+
+def _manifest_strings(value: object) -> bool:
+    return (
+        isinstance(value, list) and bool(value)
+        and all(isinstance(item, str) and item for item in value)
+        and len(set(value)) == len(value)
+    )
+
+
+def _manifest_path(path: str, directory: bool = False) -> bool:
+    body = path.removesuffix("/") if directory else path
+    return "\\" not in body and all(part not in ("", ".", "..") for part in body.split("/"))
+
+
+def _declared_derived_paths(base_sha: object) -> set[str]:
+    """Paths the base commit's derived-artifact manifest declares.
+
+    A declared derived file, such as a vendored bundle, is rebuilt and compared
+    by a named CI check, so a missing patch on it hides nothing a reviewer
+    could read. The manifest is read from the base commit in the local clone;
+    an unreadable or malformed manifest declares nothing, which keeps the
+    checkpoint firing.
+    """
+    if not isinstance(base_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", base_sha):
+        return set()
+    result = subprocess.run(
+        ["git", "show", f"{base_sha}:{DERIVED_MANIFEST}"],
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return set()
+    try:
+        manifest = json.loads(result.stdout.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return set()
+    if not isinstance(manifest, dict) or set(manifest) != {"version", "artifacts"}:
+        return set()
+    artifacts = manifest["artifacts"]
+    if type(manifest["version"]) is not int or manifest["version"] != 1:
+        return set()
+    if not isinstance(artifacts, list) or not artifacts:
+        return set()
+    paths: set[str] = set()
+    # Keep the exemption as strict as parseDerivedManifest in src/derived.ts.
+    for entry in artifacts:
+        if (
+            not isinstance(entry, dict)
+            or set(entry) - {"name", "paths", "sources", "checks", "commitPin"}
+            or not isinstance(entry.get("name"), str)
+            or not entry["name"].strip()
+            or not isinstance(entry.get("commitPin", False), bool)
+            or not all(_manifest_strings(entry.get(key)) for key in ("paths", "sources", "checks"))
+        ):
+            return set()
+        sources = entry["sources"]
+        if any(not _manifest_path(source, directory=True) for source in sources):
+            return set()
+        if any(check.strip() != check for check in entry["checks"]):
+            return set()
+        for path in entry["paths"]:
+            if (
+                not _manifest_path(path) or path == DERIVED_MANIFEST or path in paths
+                or any(path.startswith(s) if s.endswith("/") else path == s for s in sources)
+            ):
+                return set()
+            paths.add(path)
+    return paths
+
+
 def _scope_signals(repo: str, pr: int) -> dict[str, Any]:
     """Count what the scope checkpoint reads: behaviour commits and patchless files.
 
@@ -677,7 +864,12 @@ def _scope_signals(repo: str, pr: int) -> dict[str, Any]:
     checked against the total the PR itself reports. Truncation is unknown
     scope, not zero scope, and the largest changesets are the ones that reach
     the caps.
+
+    On GitHub, files the base commit declares in `DERIVED_MANIFEST` are left out
+    of the patchless count, unless the PR changes that manifest.
     """
+    if _on_gitlab():
+        return _gitlab_scope_signals(repo, pr)
     pull = _json_output(["api", f"repos/{repo}/pulls/{pr}"])
     if not isinstance(pull, dict):
         _fail("GitHub returned malformed pull-request metadata")
@@ -716,6 +908,16 @@ def _scope_signals(repo: str, pr: int) -> dict[str, Any]:
             "could not read the whole PR for the scope checkpoint: GitHub reported "
             f"{file_total} changed files but returned {len(files)}"
         )
+    manifest_changed = any(
+        DERIVED_MANIFEST in (row.get("filename"), row.get("previous_filename"))
+        for row in files
+    )
+    base = pull.get("base")
+    derived = (
+        set()
+        if manifest_changed
+        else _declared_derived_paths(base.get("sha") if isinstance(base, dict) else None)
+    )
     missing: list[str] = []
     for row in files:
         name = row.get("filename")
@@ -727,8 +929,44 @@ def _scope_signals(repo: str, pr: int) -> dict[str, Any]:
             or type(deletions) is not int
         ):
             _fail("GitHub returned malformed PR files")
-        if row.get("status") != "removed" and not row.get("patch") and additions + deletions > 0:
+        if (
+            row.get("status") != "removed"
+            and not row.get("patch")
+            and additions + deletions > 0
+            and name not in derived
+        ):
             missing.append(name)
+    return {"behaviour_commits": behaviour, "missing_patch_files": sorted(missing)}
+
+
+def _gitlab_scope_signals(repo: str, pr: int) -> dict[str, Any]:
+    """The same counts from a GitLab MR; the helper refuses a truncated read."""
+    inputs = _ledger_json(["mr-scope-inputs", "--repo", repo, "--pr", str(pr)])
+    commits = inputs.get("commits") if isinstance(inputs, dict) else None
+    files = inputs.get("files") if isinstance(inputs, dict) else None
+    if not isinstance(commits, list) or not isinstance(files, list):
+        _fail("GitLab returned malformed scope inputs")
+    behaviour = 0
+    for row in commits:
+        if (
+            not isinstance(row, dict)
+            or type(row.get("parents")) is not int
+            or not isinstance(row.get("headline"), str)
+        ):
+            _fail("GitLab returned malformed MR commits")
+        if row["parents"] == 1 and BEHAVIOUR_COMMIT_RE.match(row["headline"]):
+            behaviour += 1
+    missing: list[str] = []
+    for row in files:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("path"), str)
+            or not isinstance(row.get("deleted"), bool)
+            or not isinstance(row.get("patch"), bool)
+        ):
+            _fail("GitLab returned malformed MR files")
+        if not row["deleted"] and not row["patch"]:
+            missing.append(row["path"])
     return {"behaviour_commits": behaviour, "missing_patch_files": sorted(missing)}
 
 
@@ -739,16 +977,22 @@ def _scope_checkpoint_fires(signals: dict[str, Any]) -> bool:
     )
 
 
-def _with_scope_decision(content: str, signals: dict[str, Any], decision: str) -> str:
+def _with_scope_decision(
+    content: str, signals: dict[str, Any], decision: str, decided_by: str | None = None
+) -> str:
     owner = re.match(r"<!-- local-review-owner-transition:v1 id=[0-9a-f]{64} -->\n", content)
     if owner:
-        return owner.group(0) + _with_scope_decision(content[owner.end():], signals, decision)
+        return owner.group(0) + _with_scope_decision(
+            content[owner.end():], signals, decision, decided_by
+        )
     # The engine plan marker must stay first, where the run parser reads it.
+    # `decision=` stays last: replay reads it at the end of the marker.
     marker = (
         "<!-- local-review-scope:v1 "
         f"behaviour-commits={signals['behaviour_commits']} "
         f"missing-patch-files={len(signals['missing_patch_files'])} "
-        f"decision={decision} -->\n\n"
+        + (f"by={decided_by} " if decided_by else "")
+        + f"decision={decision} -->\n\n"
     )
     plan = re.match(r"<!-- local-review-(?:sequence|plan):v1 [^\n]* -->\n\n", content)
     at = plan.end() if plan else 0
@@ -794,8 +1038,11 @@ def _start_lifecycle(args: argparse.Namespace) -> tuple[dict[str, Any], str | No
     identifier = getattr(args, "owner_transition_id", None)
     if state["state"] == "transitioned":
         transition = state["transition"]
-        if not args.restart or getattr(args, "scope_decision", None) != "keep" or identifier != transition["id"] or args.head != transition["binding"]["head"]:
+        if not args.restart or getattr(args, "scope_decision", None) != "keep" or identifier != transition["id"]:
             _fail("owner transition requires separate explicit restart, scope keep, exact head and --owner-transition-id")
+        if args.head != transition["binding"]["head"]:
+            _fail("owner transition requires separate explicit restart, scope keep, exact head and --owner-transition-id; "
+                  "the head moved since the transition, so the user must approve a superseding transition at this head")
     elif state["state"] in ("none", "active", "ended"):
         if identifier is not None and not (state["state"] == "active" and state["run"].get("ownerTransition") == identifier):
             _fail("owner transition is absent, consumed or belongs to another run")
@@ -814,7 +1061,13 @@ def _transition_run(args: argparse.Namespace) -> None:
         _fail("transition approval helper is unavailable")
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
+    supersedes = getattr(args, "supersedes", None)
+    if supersedes is not None and not re.fullmatch(r"[0-9a-f]{64}", supersedes):
+        _fail("--supersedes must be a full transition digest")
     scope = {key: getattr(args, key) for key in ("repo", "pr", "head", "run_id", "run_comment_id", "from_actor", "to_actor")}
+    # Always in scope: an approval with no `supersedes` cannot replace a pending
+    # transition, and a superseding approval cannot open a first one.
+    scope["supersedes"] = supersedes
 
     def operation(binding: dict[str, Any], reserve: Any) -> dict[str, Any]:
         canonical = json.dumps(binding, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
@@ -827,13 +1080,21 @@ def _transition_run(args: argparse.Namespace) -> None:
         if existing:
             if existing[0]["binding"] != binding:
                 _fail("transition replay binding changed")
-            _verify_issue_comment(args.repo, existing[0]["commentId"], body)
+            _verify_issue_comment(args.repo, existing[0]["commentId"], body, args.pr)
             _verify_live_head(args.repo, args.pr, args.head)
             if _lifecycle(args.repo, args.pr) != state:
                 _fail("lifecycle changed while reconciling transition")
             return dict(verified=True, replayed=True, transition_id=identifier, restart_authorized=False)
         source = state.get("run")
-        if (state["state"] not in ("foreign-active", "foreign-ended") or source is None or
+        pending = state.get("transition")
+        if supersedes is None:
+            admitted = state["state"] in ("foreign-active", "foreign-ended")
+        else:
+            # A moved head before the first run: only this actor's own pending,
+            # unconsumed transition of the same source run, at another head.
+            admitted = (state["state"] == "transitioned" and pending is not None and pending["id"] == supersedes
+                        and pending["binding"]["to_actor"] == args.to_actor and pending["binding"]["head"] != args.head)
+        if (not admitted or source is None or
             source["actor"] != args.from_actor or source["commentId"] != args.run_comment_id or source["id"] != args.run_id):
             _fail("transition names a stale, competing or unrelated run")
         if _lifecycle(args.repo, args.pr) != state:
@@ -865,6 +1126,18 @@ def _restart_helper() -> Any:
     return helper
 
 
+def _scope_reserved_for_user(helper: Any) -> bool:
+    """Whether the autonomy policy reserves scope decisions for the user.
+
+    An installed policy whose stops the report could not read counts as
+    reserving them, so an unverifiable install fails closed.
+    """
+    report = helper._policy_report()
+    if report.get("installed") and "configured" not in report:
+        return True
+    return "scope-decision" in report.get("stops", ())
+
+
 def _start_run(args: argparse.Namespace) -> None:
     approval_id = getattr(args, "restart_approval_id", None)
     if approval_id is None:
@@ -880,9 +1153,39 @@ def _start_run(args: argparse.Namespace) -> None:
     def operation(record: dict[str, Any], reserve: Any) -> str:
         if record["deep"] and args.tier != "deep":
             _fail("approval requires Deep review")
-        if record["scope_decision"] != getattr(args, "scope_decision", None):
+        decision = getattr(args, "scope_decision", None)
+        recorded = record["scope_decision"]
+        # An approval authorizes the restart; it need not carry the scope.
+        # Without one, the herder may add its own `keep`, which grants nothing.
+        # A recorded decision is the user's and binds the run as recorded.
+        if recorded is not None and recorded != decision:
             _fail("scope decision differs from the restart approval")
-        args.restart_reserve = reserve
+        if recorded is None and decision not in (None, "keep"):
+            _fail("a restart approval admits only a herder keep; split before restarting")
+        if (
+            recorded is not None
+            and record.get("source") != "autonomy-policy"
+            and getattr(args, "scope_decided_by", None) == "herder"
+        ):
+            _fail("the user's restart approval recorded this scope decision, not the herder")
+        if (
+            record.get("source") == "autonomy-policy"
+            and getattr(args, "scope_decided_by", None) == "user"
+        ):
+            # No user takes part in a policy restart, so no decider is the user.
+            _fail("an autonomy-policy restart carries no user scope decision")
+        def reserve_checked(run_id: str) -> None:
+            # The approval gate sees only the recorded scope. Check an added
+            # keep here so reconciliation of a published run stays read-only.
+            if (
+                recorded is None and decision == "keep"
+                and getattr(args, "scope_decided_by", None) != "user"
+                and _scope_reserved_for_user(helper)
+            ):
+                _fail("scope-decision stop; the user decides this PR's scope")
+            reserve(run_id)
+
+        args.restart_reserve = reserve_checked
         args.restart_intent = record.get("intent")
         args.restart_record = record
         output = io.StringIO()
@@ -977,6 +1280,11 @@ def _start_run_checked(args: argparse.Namespace) -> None:
     if transition_id is not None:
         content = f"<!-- local-review-owner-transition:v1 id={transition_id} -->\n" + content
     scope_decision = getattr(args, "scope_decision", None)
+    if getattr(args, "scope_decided_by", None) is not None and scope_decision is None:
+        _fail("--scope-decided-by requires --scope-decision")
+    if scope_decision == "split" and getattr(args, "scope_decided_by", None) == "herder":
+        # A split creates new runs, so it is the user's; full auto splits via split-plan.
+        _fail("a herder records only keep; a split is the user's, never a start-run")
     max_rounds = TIER_CAPS[args.tier]
     previous_end = (
         None if previous is None else _run_end(rows, cast(str, previous["run_id"]))
@@ -1057,11 +1365,21 @@ def _start_run_checked(args: argparse.Namespace) -> None:
 
     if replay_restart:
         _fail("restart successor differs or has ended; refusing another budget")
+    if (
+        scope_decision is not None
+        and getattr(args, "scope_decided_by", None) == "herder"
+        and getattr(args, "restart_reserve", None) is None
+        and _scope_reserved_for_user(_restart_helper())
+    ):
+        # First, typed-restart and transitioned runs; an approval checks at reservation.
+        _fail("scope-decision stop; the user decides this PR's scope")
 
     scope_signals: dict[str, Any] | None = None
     if scope_decision is not None:
         scope_signals = _scope_signals(args.repo, args.pr)
-        content = _with_scope_decision(content, scope_signals, scope_decision)
+        content = _with_scope_decision(
+            content, scope_signals, scope_decision, getattr(args, "scope_decided_by", None)
+        )
     if previous is not None and not args.restart:
         _fail("a local-review run already exists; an explicit restart is required")
     if previous is not None and previous_end is None and lifecycle["state"] != "transitioned":
@@ -1077,8 +1395,9 @@ def _start_run_checked(args: argparse.Namespace) -> None:
                 f"(checkpoint at {SCOPE_BEHAVIOUR_COMMIT_LIMIT}) and "
                 f"{len(files)} changed files GitHub returns without a patch"
                 + (f" ({shown})" if files else "")
-                + "; decide whether it bundles changes that should be split, then "
-                "re-run start-run with --scope-decision keep or --scope-decision split"
+                + "; assess whether it bundles changes that should be split, then "
+                "re-run start-run with --scope-decision keep and --scope-decided-by "
+                "naming who decided; a split is the user's"
             )
     supersedes = None if previous is None else cast(int, previous["comment_id"])
     restart_record = getattr(args, "restart_record", None)
@@ -1131,6 +1450,26 @@ def _start_run_checked(args: argparse.Namespace) -> None:
     )
 
 
+ATTESTATION_PREFIXES = ("<!-- local-review-pass:v3", "<!-- local-review-complete:v3")
+
+
+def _reader_identity(engine: str) -> str:
+    """Gemini attests under either name; both are one reviewer."""
+    return "gemini" if engine == "antigravity" else engine
+
+
+def _pass_stance(*, tier: str, round_number: int, read_before: bool) -> str:
+    """Mirror the ledger's convergence split, including the late-joiner rule.
+
+    Lean's final round and Deep's rounds 3+ are convergence rounds, except for an
+    engine with no earlier authenticated attestation in this run: it is joining
+    late, and its first cold read is adversarial whatever the round.
+    """
+    if round_number < (2 if tier == "lean" else 3):
+        return "adversarial"
+    return "convergence" if read_before else "adversarial"
+
+
 def _pass_authorization(args: argparse.Namespace) -> dict[str, Any]:
     rows = _issue_comments(args.repo, args.pr)
     records = _run_records(rows)
@@ -1164,16 +1503,32 @@ def _pass_authorization(args: argparse.Namespace) -> dict[str, Any]:
         )
     existing: set[tuple[str, int]] = set()
     highest_round = 0
+    # Engines this run already holds a pass or completion attestation for, with
+    # the earliest such round. An unparseable attestation-shaped row cannot be
+    # attributed, so it marks every engine as having read: fail closed.
+    read_rounds: dict[str, int] = {}
+    unattributed_read = False
     for row in rows:
-        if (
-            not isinstance(row.get("id"), int)
-            or cast(int, row["id"]) <= start_comment_id
-        ):
+        row_id = row.get("id")
+        if type(row_id) is not int:
+            unattributed_read = True
+            continue
+        if row_id <= start_comment_id:
             continue
         body = row.get("body")
         if not isinstance(body, str):
             continue
-        for marker in (*PASS_V3_RE.finditer(body), *COMPLETE_V3_RE.finditer(body), *RECOVERY_V1_RE.finditer(body)):
+        normalized_body = body.replace("\r\n", "\n")
+        if normalized_body.startswith(ATTESTATION_PREFIXES):
+            first_line = normalized_body.split("\n", 1)[0]
+            attestation = PASS_V3_RE.match(first_line) or COMPLETE_V3_RE.match(first_line)
+            if attestation is None:
+                unattributed_read = True
+            else:
+                reader = _reader_identity(attestation.group("engine"))
+                read_round = int(attestation.group("round"))
+                read_rounds[reader] = min(read_rounds.get(reader, read_round), read_round)
+        for marker in (*PASS_V3_RE.finditer(normalized_body), *COMPLETE_V3_RE.finditer(normalized_body), *RECOVERY_V1_RE.finditer(normalized_body)):
             engine = marker.group("engine")
             if engine == "antigravity":
                 engine = "gemini"
@@ -1205,11 +1560,11 @@ def _pass_authorization(args: argparse.Namespace) -> dict[str, Any]:
         "round": args.round,
         "run_round": run_round,
         "run_id": run["run_id"],
-        # Lean's final round and Deep's rounds 3+ use the ledger's convergence split.
-        "stance": (
-            "convergence"
-            if run_round >= (2 if run["tier"] == "lean" else 3)
-            else "adversarial"
+        "stance": _pass_stance(
+            tier=cast(str, run["tier"]),
+            round_number=run_round,
+            read_before=unattributed_read
+            or read_rounds.get(_reader_identity(args.engine), run_round) < run_round,
         ),
         "tier": run["tier"],
         "verified": True,
@@ -1367,8 +1722,29 @@ def _handoff_digest(
     return _canonical_digest(payload)
 
 
-def _verify_issue_comment(repo: str, comment_id: int, expected_body: str) -> None:
-    response = _json_output(["api", f"repos/{repo}/issues/comments/{comment_id}"])
+def _post_gitlab_note(repo: str, pr: int, body: str) -> Any:
+    """Post a general MR note through the ledger helper, which refuses quick actions."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="activeloom-note-") as scratch:
+        path = Path(scratch) / "body.md"
+        path.write_text(body, encoding="utf-8")
+        return _ledger_json(
+            ["mr-post-note", "--repo", repo, "--pr", str(pr), "--body-file", str(path)]
+        )
+
+
+def _verify_issue_comment(
+    repo: str, comment_id: int, expected_body: str, pr: int | None = None
+) -> None:
+    if _on_gitlab():
+        if pr is None:
+            _fail("verifying a GitLab note needs its merge request")
+        response = _ledger_json(
+            ["mr-note", "--repo", repo, "--pr", str(pr), "--comment-id", str(comment_id)]
+        )
+    else:
+        response = _json_output(["api", f"repos/{repo}/issues/comments/{comment_id}"])
     if (
         not isinstance(response, dict)
         or response.get("body") != expected_body
@@ -1719,23 +2095,31 @@ def _sequence_decision(
         "max_rounds": run["max_rounds"],
         "mode": "chain" if fixed else "cycle",
     }
-    # A completed cycle plus a return leg is part of an alternating chain, even
-    # when the independent reviewer was clean on its first pass. The return leg
-    # is established by exact-head coverage, not by which engine attested last:
-    # requiring the initiator to be chronologically last adds no evidence over
-    # the head check below, and at the lean cap it makes convergence unreachable
-    # whenever the reviewer's pass was material.
+    # The fixing engine's final-lane attestation covers its post-fix head, but a
+    # different engine must finish a non-material pass after the last material fix.
+    last_material = next(
+        (index for index in range(len(events) - 1, -1, -1)
+         if events[index]["classification"] == "material"),
+        None,
+    )
+    independently_reviewed = last_material is None or any(
+        event["engine"] != events[last_material]["engine"]
+        and event["head"] == head
+        and event["classification"] in ("clean", "minor")
+        for event in events[last_material + 1:]
+    )
     clean = (
         len(latest) == len(set(sequence))
         and all(latest[engine]["head"] == head for engine in sequence)
-        and all(latest[engine]["classification"] in ("clean", "minor") for engine in sequence)
+        and all(latest[engine]["classification"] != "blocked" for engine in sequence)
+        and independently_reviewed
     )
     if fixed and len(events) == len(sequence):
         return {
             **result,
             "status": "converged" if clean and len(latest) > 1 else "plan-complete",
         }
-    if not fixed and len(events) > len(sequence) and clean:
+    if not fixed and clean:
         return {**result, "status": "converged"}
     engine = sequence[len(events) if fixed else len(events) % len(sequence)]
     number = 1 + sum(event["engine"] == engine for event in events)
@@ -1758,6 +2142,162 @@ def _next_pass(args: argparse.Namespace) -> None:
     decision = _sequence_decision(rows, run, args.head)
     _verify_head(args.repo, args.pr, args.head)
     print(json.dumps(decision, sort_keys=True))
+
+
+# Session mode: the user launches a pass in their own terminal. Each engine's
+# CLI, how it takes the pinned model and effort, the skills root its sessions
+# load helpers from, and how it is asked to run a skill.
+USER_LAUNCH = {
+    "claude": {"cli": "claude", "root": ".claude"},
+    "codex": {"cli": "codex", "root": ".codex"},
+    "gemini": {"cli": "agy", "root": ".agents"},
+}
+INHERIT_MODEL = "inherit"
+
+
+ENV_ENTRY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[^\r\n]*")
+
+
+def _user_launch_line(
+    engine: str, worktree: str, model: str, effort: str, extra: list[str],
+    env: list[str],
+) -> str:
+    for entry in env:
+        if not ENV_ENTRY.fullmatch(entry):
+            _fail(f"--env entry {entry!r} is not KEY=VALUE")
+    # The repository's pane-env entries, which every herd session carries.
+    pins: list[str] = []
+    if engine == "claude":
+        # As on a Claude pane: an inherited CLAUDE_CODE_EFFORT_LEVEL takes
+        # precedence over --effort, so the pinned pair goes in the environment too.
+        if model != INHERIT_MODEL:
+            pins.append(f"ANTHROPIC_MODEL={model}")
+        pins.append(f"CLAUDE_CODE_EFFORT_LEVEL={effort}")
+    argv = ["env", *env, *pins] if env or pins else []
+    argv.append(USER_LAUNCH[engine]["cli"])
+    if engine == "codex":
+        if model != INHERIT_MODEL:
+            argv += ["-m", model]
+        argv += ["-c", f'model_reasoning_effort="{effort}"']
+    else:
+        if model == INHERIT_MODEL and engine == "gemini":
+            _fail("a gemini pass needs an explicit pinned model; inherit is not supported")
+        if model != INHERIT_MODEL:
+            argv += ["--model", model]
+        argv += ["--effort", effort]
+    argv += extra
+    return f"cd {shlex.quote(worktree)} && {shlex.join(argv)}"
+
+
+def _user_skill_line(engine: str, skill: str, target: str) -> str:
+    if engine == "codex":
+        return f"Use .codex/skills/{skill}/SKILL.md for {target}"
+    return f"/{skill} {target}"
+
+
+def _unbound_user_instructions(
+    engine: str, worktree: Path, head: str, skills: list[str], target: str,
+) -> list[str]:
+    root = USER_LAUNCH[engine]["root"]
+    pin_path = worktree / root / "skills/critique/scripts/review-ledger.version"
+    try:
+        pin = pin_path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        _fail(f"the review worktree has no ledger version pin at {pin_path}")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pin):
+        _fail(f"the ledger version pin at {pin_path} is malformed")
+    helper = f"{root}/skills/critique/scripts/review-ledger.js"
+    lines = [
+        "2. In that session, check the exact head and the ledger helper pin first:",
+        "",
+        f'   test "$(git rev-parse HEAD)" = {head}',
+        f'   test "$(node {helper} --version)" = {pin}',
+        "",
+        "3. Then give it this prompt:",
+        "",
+    ]
+    if "refactorpass" in skills:
+        lines.append(
+            "   " + _user_skill_line(engine, "refactorpass", target)
+            + "   (its ledger latch decides whether it runs), then:"
+        )
+    lines.append("   " + _user_skill_line(engine, skills[-1], target))
+    return lines
+
+
+def _user_handoff(args: argparse.Namespace) -> None:
+    """Read-only: render the handoff for the run's next pass, launched by the user."""
+    rows = _issue_comments(args.repo, args.pr)
+    records = _run_records(rows)
+    if not records:
+        _fail("no authenticated local-review run exists; no pass is due")
+    run = records[-1]
+    if _run_end(rows, cast(str, run["run_id"])) is not None:
+        _fail("the current local-review run has ended; no pass is due")
+    decision = _sequence_decision(rows, run, args.head)
+    if decision["status"] != "next":
+        _fail(f"no pass is due: the run reports {decision['status']}")
+    _verify_head(args.repo, args.pr, args.head)
+    engine = cast(str, decision["engine"])
+    number = cast(int, decision["round"])
+    if args.engine is not None and args.engine != engine:
+        _fail(f"the next pass belongs to {engine}, not {args.engine}")
+    worktree = Path(args.worktree)
+    if not worktree.is_absolute():
+        _fail("--worktree must be an absolute path")
+    silent = SILENT_SCOPE is not None
+    skills = (
+        ["deepcritique"]
+        if run["tier"] == "deep"
+        else (["refactorpass", "critique"] if number == 1 else ["critique"])
+    )
+    context = _read_context(args.context_file).strip() if args.context_file else ""
+    target = f"{args.pr}{' silent' if silent else ''}"
+    prompt = (
+        f"Review pass for {args.repo} PR #{args.pr}, run {run['run_id']}, round "
+        f"{number}, pinned base {run['base']}, exact head {args.head}. Post verified "
+        "findings inline before edits; validate, commit, push, reply and resolve; "
+        "publish the normal review result."
+        + (
+            (
+                " This PR is silent: pass `silent` to the skill and keep the ledger "
+                "local per the protocol's Silent mode."
+                if args.bound_entry_file is None
+                else " This PR is silent: keep the ledger local per the protocol's Silent mode."
+            )
+            if silent else ""
+        )
+        + (f" {context}" if context else "")
+        + " This session owns exactly this one pass: do not launch another engine, "
+        "start or finish the run, mark the PR ready, merge, or force-push. If a "
+        "preflight check or a helper refuses, report the command and its exact "
+        "error, post nothing, and stop."
+    )
+    lines = [
+        f"USER PASS: {args.repo}#{args.pr} {engine} r{number} at {args.head[:12]}",
+        "",
+        "1. Launch in your own terminal (a bare CLI without these pins will not do):",
+        "",
+        "   " + _user_launch_line(
+            engine, str(worktree), args.model, args.effort, args.launch_arg or [],
+            args.env or [],
+        ),
+        "",
+    ]
+    if args.bound_entry_file is None:
+        lines.extend(_unbound_user_instructions(engine, worktree, args.head, skills, target))
+    else:
+        entry = _read_context(args.bound_entry_file).strip()
+        if not entry:
+            _fail("bound entry instructions must be present")
+        lines.extend(["2. Give the session this plain prompt:", "", entry])
+    lines.append("   " + prompt)
+    lines += [
+        "",
+        f"The herder waits for the {engine} round {number} pass record at this head and "
+        "continues on its own. It posts, attests and edits nothing for this pass.",
+    ]
+    print("\n".join(lines))
 
 
 def _recover_pass(args: argparse.Namespace) -> None:
@@ -1892,6 +2432,13 @@ def _parser() -> argparse.ArgumentParser:
         choices=SCOPE_DECISIONS,
         help="record a scope decision; required when the scope checkpoint fires",
     )
+    start.add_argument(
+        "--scope-decided-by",
+        choices=SCOPE_DECIDERS,
+        # Omitted fields must not change reserved restart fingerprints.
+        default=argparse.SUPPRESS,
+        help="record who made the scope decision in the scope marker",
+    )
     start.set_defaults(handler=_start_run)
 
     state = commands.add_parser(
@@ -1907,6 +2454,7 @@ def _parser() -> argparse.ArgumentParser:
     transition.add_argument("--head", required=True, type=_sha)
     transition.add_argument("--pr", required=True, type=int)
     transition.add_argument("--run-comment-id", required=True, type=int)
+    transition.add_argument("--supersedes", help="the pending transition digest the approval names as replaced")
     transition.set_defaults(handler=_transition_run)
 
     authorize = commands.add_parser("authorize-pass")
@@ -1936,6 +2484,29 @@ def _parser() -> argparse.ArgumentParser:
     next_pass.add_argument("--pr", required=True, type=int)
     next_pass.add_argument("--head", required=True, type=_sha)
     next_pass.set_defaults(handler=_next_pass)
+
+    user = commands.add_parser(
+        "user-handoff",
+        help="read-only: print the handoff for the run's next pass, launched by the user",
+    )
+    user.add_argument("--repo", required=True)
+    user.add_argument("--pr", required=True, type=int)
+    user.add_argument("--head", required=True, type=_sha)
+    user.add_argument("--engine", choices=ENGINES, help="refuse unless the next pass is this engine's")
+    user.add_argument("--worktree", required=True, help="absolute path of the review worktree")
+    user.add_argument("--model", required=True, help="the run's pinned model for this engine")
+    user.add_argument("--effort", required=True, help="the run's pinned effort for this engine")
+    user.add_argument(
+        "--launch-arg", action="append", metavar="ARG",
+        help="one resolved user launch argument (repeat; use --launch-arg=-x for flags)",
+    )
+    user.add_argument(
+        "--env", action="append", metavar="KEY=VALUE",
+        help="one pane-env entry the launched session must carry (repeat)",
+    )
+    user.add_argument("--context-file", help="extra prompt text, such as carried findings")
+    user.add_argument("--bound-entry-file", help="verified entry commands and instructions for the assigned lanes")
+    user.set_defaults(handler=_user_handoff)
 
     recover = commands.add_parser("recover-pass")
     recover.add_argument("--repo", required=True)
