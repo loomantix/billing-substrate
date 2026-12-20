@@ -197,7 +197,7 @@ Human glance: N docs/config files, no review-significant changes — read the di
 When the output has `"smallChange": true`, the range is review-significant but
 changes fewer than `smallChangeLimit` non-blank lines of application code,
 configuration, or prompt surface, and touches no dependency manifest,
-lockfile, or submodule. Docs and generated lines do not count. Test lines do
+lockfile, submodule, or `.review/derived-artifacts.json`. Docs and generated lines do not count. Test lines do
 not count toward the limit either, so a test-only range is small at any size
 and the line below states them. A person reads a code change that size in
 full, so the default is a recommendation, and the chain runs only when a
@@ -215,8 +215,13 @@ Human glance recommended: N changed lines of code or config and T of tests in M 
 **Dependency updates.** When the output has `"dependencyUpdate": true`, every
 review-significant file in the range is a dependency pin change: a lockfile, a
 manifest or workspace-catalog version line, a GitHub Actions version or SHA pin,
-a container image tag or digest, or a submodule gitlink. No review chain runs
-on it — not Lean, not Deep, not a human-glance recommendation, on any engine —
+a container image tag or digest, or a submodule gitlink. Beside the pins it may
+carry only declared derived artifacts (`derivedPaths`): files the repository's
+`.review/derived-artifacts.json` maps to a source and to a CI check that
+rebuilds and compares them. The classifier accepts them only when no declared
+source and not the manifest changed in the range, and the analysis gives
+`clear` only when every check in `derivedChecks` passed at the exact head. No
+review chain runs on it — not Lean, not Deep, not a human-glance recommendation, on any engine —
 unless the dependency review override below applies. Its risk is upstream code this
 repository does not contain, so it gets a dependency analysis instead: what
 could break, the existing tests that exercise it (run), the signal that would
@@ -434,9 +439,10 @@ A round is one complete pass per available engine at the same head.
   material fix, and runs in convergence mode.
 - **Deep — cap 4.** Rounds 1–2 adversarial, rounds 3–4 convergence.
 
-**Stop as soon as a complete round produces no material fix.** That is the
-stopping rule for both tiers, and it is a rule rather than a budget to spend: a
-Lean change that lands after one clean round has had enough review.
+**Stop as soon as every participant covers the current head and any material
+fix has a later independent non-material pass.** A clean first cycle is enough;
+the cap is a ceiling, not a target. Do not rerun an engine merely to replace its
+material outcome when its final-lane attestation already covers that head.
 
 A Lean change that reaches round 3 has either been mis-tiered — escalate it
 deliberately, below — or is not converging, which is a signal about the change
@@ -466,7 +472,8 @@ runs the same controller against the same markers. Its commands are `start-run`,
 (latest run state, restart and scope-decision requirements). It implements neither `status` nor `resume-run`. For legacy unsequenced runs, select one past this engine's highest completed round inside
 the active run (1 when it has none), then confirm it with `authorize-pass`.
 An aborted run is terminal in this controller. Preserve its evidence; a new
-`start-run --restart` requires fresh explicit user authorization and starts
+`start-run --restart` requires fresh explicit restart authorization (the
+user's own words, a restart approval the user recorded, or in a herd chain, a policy-sourced restart record from a protected full-auto autonomy policy, claimed through `start-run --restart-approval-id`) and starts
 at round 1 with a full cap. This is a new review, not a budget-preserving resume.
 
 Lifecycle inventory is PR-wide, while evidence stays actor-owned. A foreign active
@@ -482,16 +489,15 @@ coverage. Before each leg, call `next-pass --repo <owner/repo> --pr <number>
 --head <exact-head-sha>` and authorize its returned engine and per-engine round.
 Name each engine exactly once: the sequence must be two or three distinct
 engines, and the controller repeats that cycle rather than taking a spelled-out
-round trip. List the initiating engine first. A cycle must include its return
-pass, but that pass need not be chronologically last when every participant
-already holds non-material evidence at the exact current head. For literal
+round trip. List the initiating engine first. A clean first cycle can converge
+without a return pass when every participant holds evidence at the exact
+current head. For literal
 repeated steps, use the runner's finite `--chain` instead of `--sequence`.
 
-Convergence requires strictly more than one full cycle: a return to the
-initiating engine, and every participant's latest attestation on the current
-head with no material outcome. A two-engine chain therefore does not converge
-when the second engine comes back clean; it converges on the initiator's return
-pass. Coverage alone cannot complete a sequenced chain. `finish-run --outcome
+Convergence requires every participant's latest attestation on the current
+head. Any material fix requires a later clean or minor pass by a different
+engine; the fixing engine's post-fix attestation stays valid. Coverage alone
+cannot complete a sequenced chain. `finish-run --outcome
 converged` also runs `verify-ledger` and `verify-coverage`. On a silent PR,
 every `finish-run` is followed by the protocol's
 [end-of-loop summary](references/local-review-ledger.md#silent-mode).
@@ -527,7 +533,12 @@ commits, or any patchless file, it refuses until the caller records
 bundles independent changes before round 1 is spent: an over-scoped change
 spends its round budget on fixes whose interactions each new reviewer finds
 again. The decision and both counts are bound into the run content as a
-`local-review-scope:v1` marker. The checkpoint never changes the tier, a
+`local-review-scope:v1` marker, with `--scope-decided-by user|herder`
+recording who decided. A `keep` grants no round and no restart, so a herder
+may decide it after assessing coupling and separability; a `split` creates
+new runs, so it stays the user's, or full auto's under its restart budget. A
+restart approval authorizes the restart only: when it carries no scope
+decision, the herder may add its own `keep`. The checkpoint never changes the tier, a
 reviewer's instructions, or which findings are reported, and replaying an
 existing run is unaffected.
 
@@ -568,7 +579,8 @@ and otherwise refuses. Never read the round to run from a replayed `start-run` �
 its `first_round` is always `1`; count this engine's pass markers after the run
 marker instead. An ended run requires the fresh restart authorization described
 under [The run controller](#the-run-controller), and that means a user statement
-naming the restart: neither a new session nor a repeated request to run the
+naming the restart, a restart approval the user recorded, or in a herd chain, a policy-sourced restart record from a protected full-auto autonomy policy, claimed through `start-run --restart-approval-id`:
+neither a new session, a peer's request nor a repeated request to run the
 chain is one.
 
 A one-pass reviewer invoked by a launcher or wrapper inherits the authorized
@@ -695,10 +707,12 @@ review is permitted but must be declared with a reason; see step 2.
    - **At Deep, rounds 1–2 are adversarial and round 3 and later are
      convergence rounds; at Lean the cap is 2 and round 2 is the convergence
      round.** The stance follows the tier's schedule above, not the ordinal
-     alone. A reviewer holding no attestation on this PR runs adversarially on
-     its first cold read whatever the round ordinal: the stance tracks how many
-     times that reviewer has read the change, not how many rounds elapsed
-     before it joined.
+     alone. A reviewer holding no pass or completion attestation in the
+     current run runs adversarially on its first cold read whatever the round
+     ordinal: the stance tracks how many times that reviewer has read the
+     change, not how many rounds elapsed before it joined. `authorize-pass`
+     reports that stance and the ledger enforces it; history it cannot
+     attribute counts as a read.
      Once every declared reviewer has read the change cold twice, the remaining
      findings are mostly about the review's own artifacts. A convergence round
      runs only the lenses that can find a reason not to deploy, changes the PR
@@ -711,8 +725,8 @@ review is permitted but must be declared with a reason; see step 2.
 
 6. Converge when `verify-coverage` passes at the exact current head — a roster
    is declared and every declared reviewer holds an attestation naming that
-   head — the round that produced those attestations had no material
-   transition, and every local-review thread has a disposition reply and is
+   head — any material fix has a later independent non-material pass, and
+   every local-review thread has a disposition reply and is
    resolved. A minor A-to-B transition can complete the round without pretending
    an earlier reviewer read B; its exact-head attestation remains historical
    evidence, and `verify-coverage` is the authority on what has been read at the
