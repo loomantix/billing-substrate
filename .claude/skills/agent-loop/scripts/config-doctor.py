@@ -11,9 +11,11 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,7 +30,7 @@ class DoctorError(RuntimeError):
 _SHELL_WORDS = frozenset(
     {
         "if", "then", "for", "while", "until", "case", "{", "(", "!", ":", ".",
-        "source", "eval", "exec", "cd", "export", "set", "test", "[", "[[",
+        "source", "eval", "exec", "cd", "export", "declare", "typeset", "set", "unset", "test", "[", "[[",
         "command", "builtin", "time", "true", "false",
     }
 )
@@ -36,7 +38,9 @@ _SHELL_WORDS = frozenset(
 
 def _hook_program(hook: str) -> str | None:
     """The first command word of a hook, or None when it cannot be resolved statically."""
-    for token in hook.split():
+    _, _, scan = _command_segments(hook)
+    for match in _PREFIX_WORD.finditer(scan):
+        token = match.group()
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
             continue  # a leading environment assignment
         if token in _SHELL_WORDS or not re.fullmatch(r"[A-Za-z0-9_.+-]+", token):
@@ -74,6 +78,13 @@ _CODEX_CONFIG = re.compile(
     r"""(?P<value>\\"[^"\\]*\\"|"[^"]*"|'[^']*'|[^\s'"<>()\\]+)(?P=q))"""
 )
 _CODEX_CONFIG_FIELDS = {"model": "model", "model_reasoning_effort": "effort"}
+# The engine CLI's own model and effort variables, set in an assignment before
+# its launch word: `VAR=value claude`, `env VAR=value claude`. The Claude CLI
+# gives its effort variable precedence over `--effort`.
+_ENV_FIELDS = {"claude": {"ANTHROPIC_MODEL": "model", "CLAUDE_CODE_EFFORT_LEVEL": "effort"}}
+# Adjacent quoted and unquoted pieces belong to the same assignment word.
+_PREFIX_WORD = re.compile(r"""\(|\)|(?:[^\s()'\"\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+""")
+_REDIR_OP = re.compile(r"^\d*(?:<<-|<<|<>|>>|>&|<&|>\|?|<)(.*)$")
 
 
 @dataclass(frozen=True)
@@ -95,8 +106,8 @@ def _setting_variable(engine: str, field: str) -> str:
     return f"AGENT_LOOP_{engine.upper()}_{field.upper()}"
 
 
-def _command_segments(hook: str) -> tuple[list[tuple[int, int]], set[int]]:
-    """Spans of the simple commands in a hook, and the offsets inside quotes.
+def _command_segments(hook: str) -> tuple[list[tuple[int, int]], set[int], str]:
+    """Return command spans, quoted offsets and a scan with substitutions masked.
 
     Commands split at unquoted ; & | and newlines outside `$(...)`.
     """
@@ -105,6 +116,8 @@ def _command_segments(hook: str) -> tuple[list[tuple[int, int]], set[int]]:
     start = 0
     quote = ""
     depth = 0
+    substitution = 0
+    scan = list(hook)
     index = 0
     while index < len(hook):
         char = hook[index]
@@ -120,16 +133,24 @@ def _command_segments(hook: str) -> tuple[list[tuple[int, int]], set[int]]:
         elif char in "'\"":
             quote = char
         elif hook.startswith("$(", index):
+            if not depth:
+                substitution = index
             depth += 1
             index += 1
+        elif char == "(" and depth:
+            depth += 1
         elif char == ")" and depth:
             depth -= 1
+            if not depth:
+                # Keep the leading $ and original offsets. The expansion is
+                # dynamic, but it must not split an assignment into words.
+                scan[substitution + 1 : index + 1] = "x" * (index - substitution)
         elif char in ";&|\n" and not depth:
             segments.append((start, index))
             start = index + 1
         index += 1
     segments.append((start, len(hook)))
-    return segments, quoted
+    return segments, quoted, "".join(scan)
 
 
 def _unquote(word: str) -> str:
@@ -140,56 +161,416 @@ def _unquote(word: str) -> str:
     return word
 
 
+def _assignment_literal(
+    engine: str,
+    fields: dict[str, str],
+    match: re.Match[str],
+    offset: int,
+    *,
+    allow_quoted_name: bool,
+) -> tuple[str | None, HookLiteral | None]:
+    """Keep the assigned name even when a dynamic value supersedes a literal."""
+    word = match.group()
+    if allow_quoted_name:
+        try:
+            parts = shlex.split(word)
+        except ValueError:
+            return None, None
+        if len(parts) != 1:
+            return None, None
+        name, sep, value = parts[0].partition("=")
+        raw = word.partition("=")[2]
+    else:
+        name, sep, raw = word.partition("=")
+        value = ""
+    if not sep or not re.fullmatch(r"[A-Za-z_]\w*", name):
+        return None, None
+    if name not in fields or not raw or any(c in raw for c in "$`\\"):
+        return name, None
+    if not allow_quoted_name:
+        try:
+            parts = shlex.split(word)
+        except ValueError:
+            return name, None
+        if len(parts) != 1:
+            return name, None
+        value = parts[0].partition("=")[2]
+    if not value:
+        return name, None
+    start = offset + match.start()
+    field = fields[name]
+    variable = _setting_variable(engine, field)
+    replacement = f'{name}="${variable}"'
+    return name, HookLiteral(engine, field, name, value, start, start + len(word), replacement)
+
+
+# Commands that print, test or look up their arguments rather than run them.
+# The launch scan ends at one, so an engine word they print is not a launch.
+_MENTION_COMMANDS = frozenset(
+    {"echo", "printf", ":", "true", "false", "test", "[", "[[", "type", "which", "hash", "alias", "help", "man"}
+)
+# Ordinary commands that never run their arguments. They end the scan only as the
+# segment's own command: later in a segment the word may be a wrapper's operand.
+_NON_LAUNCHERS = frozenset(
+    {"cd", "chmod", "chown", "cp", "git", "ln", "ls", "mkdir", "mv", "rm", "touch"}
+)
+
+
+def _plain_word(word: str) -> str:
+    """The word with its static quoting removed, or the word as written if it does not parse."""
+    try:
+        parts = shlex.split(word)
+    except ValueError:
+        return word
+    return parts[0] if len(parts) == 1 else word
+
+
+def _launch_words(segment: str) -> Iterator[re.Match[str]]:
+    """Remove shell redirections before any wrapper consumes its operands."""
+    words = _PREFIX_WORD.finditer(segment)
+    for match in words:
+        redir = _REDIR_OP.fullmatch(match.group())
+        if redir is None:
+            yield match
+        elif not redir.group(1):
+            next(words, None)
+
+
+_OPTIONS_WITH_VALUE = {
+    "doas": {"-a", "-C", "-u"},
+    "flock": {"-w", "--wait", "--timeout", "-E", "--conflict-exit-code"},
+    "runuser": {
+        "-u", "--user", "-g", "--group", "-G", "--supp-group",
+        "-s", "--shell", "-w", "--whitelist-environment",
+    },
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
+    "sudo": {
+        "-u", "--user", "-g", "--group", "-D", "--chdir", "-R", "--chroot",
+        "-p", "--prompt", "-C", "--close-from", "-T", "--command-timeout",
+        "-h", "--host", "-r", "--role", "-t", "--type",
+    },
+}
+
+
+def _takes_next_word(wrapper: str, option: str) -> bool:
+    options = _OPTIONS_WITH_VALUE[wrapper]
+    if option.startswith("--"):
+        return option in options
+    # A short option can end a bundle (-Eu test) or carry its value (-Eutest).
+    for index, char in enumerate(option[1:], 1):
+        if "-" + char in options:
+            return index == len(option) - 1
+    return False
+
+
+def _scan_launch_and_env(
+    engine: str,
+    segment: str,
+    offset: int,
+    quoted: set[int],
+    exports: dict[str, HookLiteral],
+) -> tuple[re.Match[str] | None, list[HookLiteral]]:
+    """Locate the engine launch word after wrapper prefixes and collect its env literals.
+
+    A word the prefix parser does not know, such as `nice` or `xargs` and its
+    options, does not end the scan. The scan skips it and picks up at the next
+    word it knows: an unquoted engine word is a launch, as it was for every
+    wrapper before the prefix parser, and `env`, the wrappers in
+    `_OPTIONS_WITH_VALUE`, assignments and redirections keep their meaning. The
+    scan ends at a comment, at a command that prints, tests or looks up its
+    arguments, and at a segment whose own command never runs them. The operands
+    of a wrapper outside `_OPTIONS_WITH_VALUE` are not recognised, so one named
+    like a printing command or the engine can hide a literal. Assignments before
+    the launch word stay in force unless `env` or a later assignment removes
+    them: a wrapper normally passes its environment on, and refusing a conflict
+    is the safe side when one does not.
+    """
+    fields = _ENV_FIELDS.get(engine)
+    found = exports.copy() if fields else {}
+    in_env = False
+    env_opts = False
+    wrapper = ""
+    after_command = False
+    skipped = False
+    words = _launch_words(segment)
+    for match in words:
+        word = match.group()
+        plain = _plain_word(word)
+        if word.startswith("#"):
+            return None, []
+        if wrapper:
+            # A user, lock path or duration can itself look like a command.
+            if plain.startswith("-") and plain not in {"-", "--"}:
+                if _takes_next_word(wrapper, plain):
+                    next(words, None)
+                continue
+            positional = wrapper in {"flock", "timeout"}
+            wrapper = ""
+            if plain == "--":
+                if positional:
+                    next(words, None)
+                continue
+            if positional:
+                continue
+        if after_command and plain.startswith("-"):
+            # `command -v` and `command -V` look a name up without running it.
+            if "v" in plain.lower():
+                return None, []
+            continue
+        after_command = word == "command"
+        if word in {"(", ")", "{", "}", "!", "if", "then", "else", "do", "exec", "command", "time"}:
+            continue
+        if not in_env and word == "-p":
+            continue
+        command = Path(plain).name if "=" not in plain and not plain.startswith("-") else ""
+        if command in _OPTIONS_WITH_VALUE:
+            wrapper = command
+            # `sudo` takes assignments as operands, so their names may be quoted.
+            in_env = command == "sudo"
+            env_opts = False
+            continue
+        if command == "env":
+            in_env = True
+            env_opts = True
+            continue
+        if in_env and env_opts and plain.startswith("-"):
+            word = plain
+            if word == "--":
+                env_opts = False
+            elif word in {"-i", "--ignore-environment", "-"}:
+                found.clear()
+            elif word in {"-u", "--unset"}:
+                operand = next(words, None)
+                if operand:
+                    found.pop(_plain_word(operand.group()), None)
+            elif word.startswith("--unset="):
+                found.pop(word.removeprefix("--unset="), None)
+            elif word in {"-C", "--chdir"}:
+                next(words, None)
+            elif word.startswith("--chdir="):
+                pass
+            elif not word.startswith("--"):
+                # Parse bundled short options such as `-iu FOO` or `-iC /tmp`.
+                chars = word[1:]
+                for idx, ch in enumerate(chars):
+                    if ch == "i":
+                        found.clear()
+                    elif ch == "u":
+                        rest = chars[idx + 1 :]
+                        if rest:
+                            found.pop(rest, None)
+                        else:
+                            operand = next(words, None)
+                            if operand:
+                                found.pop(_plain_word(operand.group()), None)
+                        break
+                    elif ch == "C":
+                        if not chars[idx + 1 :]:
+                            next(words, None)
+                        break
+            continue
+        # Bare prefix assignments reject quotes around NAME; env and sudo operands accept them.
+        name, literal = _assignment_literal(
+            engine, fields or {}, match, offset, allow_quoted_name=in_env
+        )
+        if name is not None:
+            if fields:
+                if literal is not None:
+                    found[name] = literal
+                else:
+                    found.pop(name, None)
+            continue
+        if (
+            offset + match.start() not in quoted
+            and word == _unquote(word)
+            and Path(word).name == engine
+        ):
+            return match, list(found.values())
+        if command in _MENTION_COMMANDS or (not skipped and command in _NON_LAUNCHERS):
+            return None, []
+        # An unknown wrapper, its option or operand, or the command an `env`
+        # runs: skip it and keep looking for the launch word.
+        skipped = True
+        in_env = False
+        env_opts = False
+    return None, []
+
+
+def _update_exports(
+    engine: str,
+    segment: str,
+    offset: int,
+    exports: dict[str, HookLiteral],
+    shell_vars: dict[str, HookLiteral | None],
+    exported_names: set[str],
+) -> None:
+    """Track explicit exports, shell assignments, and resets between simple commands."""
+    fields = _ENV_FIELDS.get(engine)
+    if not fields:
+        return
+    words = _PREFIX_WORD.finditer(segment)
+    cmd = ""
+    leading_assignments: list[tuple[str, HookLiteral | None]] = []
+    for match in words:
+        word = match.group()
+        if word in {"(", ")", "{", "}", "!", "if", "then", "else", "do", "builtin"}:
+            continue
+        name, literal = _assignment_literal(
+            engine, fields, match, offset, allow_quoted_name=False
+        )
+        if name is not None:
+            leading_assignments.append((name, literal))
+            continue
+        cmd = word
+        break
+    if not cmd:
+        for name, literal in leading_assignments:
+            shell_vars[name] = literal
+            if name in exported_names:
+                if literal is not None:
+                    exports[name] = literal
+                else:
+                    exports.pop(name, None)
+        return
+    if cmd == "unset":
+        for match in words:
+            word = match.group()
+            if word in {"--", "-v"}:
+                continue
+            if word == "-f":
+                return
+            if word.startswith("-"):
+                continue
+            name = _unquote(word)
+            exports.pop(name, None)
+            shell_vars.pop(name, None)
+            exported_names.discard(name)
+        return
+    if cmd not in {"export", "declare", "typeset"}:
+        return
+    mode = "export" if cmd == "export" else "local"
+    parse_opts = True
+    for match in words:
+        word = match.group()
+        if parse_opts and word == "--":
+            parse_opts = False
+            continue
+        if parse_opts and word.startswith("-") and "=" not in word:
+            if "x" in word[1:]:
+                mode = "export"
+            if "n" in word[1:] and cmd == "export":
+                mode = "unexport"
+            continue
+        if parse_opts and word.startswith("+") and "=" not in word and cmd in {"declare", "typeset"}:
+            if "x" in word[1:]:
+                mode = "unexport"
+            continue
+        parse_opts = False
+        name, literal = _assignment_literal(
+            engine, fields, match, offset, allow_quoted_name=True
+        )
+        if name is not None:
+            shell_vars[name] = literal
+            if mode == "export":
+                exported_names.add(name)
+                if literal is not None:
+                    exports[name] = literal
+                else:
+                    exports.pop(name, None)
+            elif mode == "unexport":
+                exported_names.discard(name)
+                exports.pop(name, None)
+            elif name in exported_names:
+                if literal is not None:
+                    exports[name] = literal
+                else:
+                    exports.pop(name, None)
+            continue
+        bare = _unquote(word)
+        if re.fullmatch(r"[A-Za-z_]\w*", bare):
+            if mode == "export":
+                exported_names.add(bare)
+                prior = shell_vars.get(bare)
+                if prior is not None:
+                    exports[bare] = prior
+                else:
+                    exports.pop(bare, None)
+            elif mode == "unexport":
+                exported_names.discard(bare)
+                exports.pop(bare, None)
+        else:
+            break
+
+
 def _hook_literals(key: str, hook: str) -> list[HookLiteral]:
-    """Model and effort flags with a literal value, in commands that run the hook's engine CLI.
+    """Model and effort flags with a literal value, in commands that run the hook's engine CLI,
+    and the CLI's own model and effort variables assigned before its launch word.
 
     A value that expands a variable is not a literal and is left alone, and so
     is flag-like text inside a quoted argument such as the prompt. A model flag
     is replaced whole by a form that drops it for a pinned model of `inherit`.
     """
     engine = REVIEW_HOOK_ENGINES[key]
-    program = re.compile(rf"(?:^|(?<=[\s(]))(?:[^\s'\"]*/)?{engine}(?=\s|$)")
-    segments, quoted = _command_segments(hook)
+    segments, quoted, scan = _command_segments(hook)
     literals: list[HookLiteral] = []
+    exports: dict[str, HookLiteral] = {}
+    shell_vars: dict[str, HookLiteral | None] = {}
+    exported_names: set[str] = set()
+    scopes: list[tuple[dict[str, HookLiteral], dict[str, HookLiteral | None], set[str]]] = []
     for seg_start, seg_end in segments:
-        segment = hook[seg_start:seg_end]
-        launch = next(
-            (m for m in program.finditer(segment) if seg_start + m.start() not in quoted), None
-        )
+        segment = scan[seg_start:seg_end]
+        for idx, ch in enumerate(segment):
+            if ch == "(" and seg_start + idx not in quoted:
+                scopes.append((exports.copy(), shell_vars.copy(), exported_names.copy()))
+        launch, env_lits = _scan_launch_and_env(engine, segment, seg_start, quoted, exports)
         if launch is None:
-            continue
-        found: list[HookLiteral] = []
-
-        def add(
-            field: str, flag: str, option: str, match: re.Match[str], span: str, prefix: str
-        ) -> None:
-            """`option` prints the flag before a value; `prefix` precedes the value in `span`."""
-            value = _unquote(match["value"])
-            if seg_start + match.start() in quoted or not value or any(c in value for c in "$`\\"):
-                return
-            variable = _setting_variable(engine, field)
-            if field == "model":
-                start, end = match.span()
-                replacement = (
-                    f'$([ "${variable}" = inherit ] || printf -- \'{option}%s\' "${variable}")'
-                )
-            else:
-                start, end = match.span(span)
-                replacement = f'{prefix}"${variable}"'
-            found.append(
-                HookLiteral(engine, field, flag, value, seg_start + start, seg_start + end, replacement)
+            next_pipe = hook[seg_end : seg_end + 1] == "|" and hook[seg_end : seg_end + 2] != "||"
+            prev_pipe = (
+                seg_start > 0
+                and hook[seg_start - 1] == "|"
+                and hook[max(0, seg_start - 2) : seg_start] != "||"
             )
+            next_bg = hook[seg_end : seg_end + 1] == "&" and hook[seg_end : seg_end + 2] != "&&"
+            if not (next_pipe or prev_pipe or next_bg):
+                _update_exports(engine, segment, seg_start, exports, shell_vars, exported_names)
+        else:
+            found: list[HookLiteral] = []
 
-        for field, pattern in _FLAG_PATTERNS[engine]:
-            for match in pattern.finditer(segment, launch.end()):
-                flag = match["flag"].strip().rstrip("=")
-                add(field, flag, f"{flag} ", match, "value", "")
-        if engine == "codex":
-            for match in _CODEX_CONFIG.finditer(segment, launch.end()):
-                name = match["key"]
-                add(_CODEX_CONFIG_FIELDS[name], f"-c {name}", f"-c {name}=", match, "token", f"{name}=")
-        literals += sorted(found, key=lambda literal: literal.start)
-    return literals
+            def add(
+                field: str, flag: str, option: str, match: re.Match[str], span: str, prefix: str
+            ) -> None:
+                """`option` prints the flag before a value; `prefix` precedes the value in `span`."""
+                value = _unquote(match["value"])
+                if seg_start + match.start() in quoted or not value or any(c in value for c in "$`\\"):
+                    return
+                variable = _setting_variable(engine, field)
+                if field == "model":
+                    start, end = match.span()
+                    replacement = (
+                        f'$([ "${variable}" = inherit ] || printf -- \'{option}%s\' "${variable}")'
+                    )
+                else:
+                    start, end = match.span(span)
+                    replacement = f'{prefix}"${variable}"'
+                found.append(
+                    HookLiteral(engine, field, flag, value, seg_start + start, seg_start + end, replacement)
+                )
+
+            for field, pattern in _FLAG_PATTERNS[engine]:
+                for match in pattern.finditer(segment, launch.end()):
+                    flag = match["flag"].strip().rstrip("=")
+                    add(field, flag, f"{flag} ", match, "value", "")
+            if engine == "codex":
+                for match in _CODEX_CONFIG.finditer(segment, launch.end()):
+                    name = match["key"]
+                    add(_CODEX_CONFIG_FIELDS[name], f"-c {name}", f"-c {name}=", match, "token", f"{name}=")
+            found.extend(env_lits)
+            literals.extend(found)
+        for idx, ch in enumerate(segment):
+            if ch == ")" and seg_start + idx not in quoted and scopes:
+                exports, shell_vars, exported_names = scopes.pop()
+    # A persistent export can reach several launches.
+    return sorted(set(literals), key=lambda literal: literal.start)
 
 
 def _warn(message: str) -> None:
