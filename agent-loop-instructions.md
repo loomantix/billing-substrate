@@ -36,28 +36,9 @@ CI runs Type-check, Test, and Build as required checks on PRs targeting `main`. 
 - **Merge commits only** — repo policy is no squash/rebase merges.
 - **Heredocs in `gh` commands cause permission prompts** — write multiline bodies to a temp file first, then `gh pr create --body-file <path>`.
 
-## What NOT to edit
+## Vendored agent files
 
-This repo consumes synced files from `loomantix/activeloom` via `.github/workflows/sync-from-upstream.yml`. The files listed below are overwritten on every sync — local edits will be reverted. The canonical list is the upstream's `scripts/sync-targets.yml`; this repo's `.activeloom-config.yml` declares an empty `skip_targets:`, so every non-`delete` destination in the manifest applies here.
-
-Synced surfaces (do **not** edit in this repo):
-
-- `.claude/skills/issues/SKILL.md` and `scripts/ready.py`, `scripts/link.py`
-- `.claude/skills/refactorpass/SKILL.md`
-- `.claude/skills/grill/SKILL.md`
-- `.claude/skills/deepgrill/SKILL.md`
-- `.claude/skills/reviewit/SKILL.md`
-- `.claude/skills/copilot-review/SKILL.md`
-- `.claude/skills/feature-dev/SKILL.md`
-- `.claude/skills/agent-loop/SKILL.md` and `scripts/agent-loop.sh`
-- `.claude/agents/code-explorer.md`, `code-architect.md`, `code-reviewer.md`
-- `.claude/REVIEW_WORKFLOW.md`
-- `.claude/settings.json`
-- `.github/copilot-instructions.md` (generated from the upstream template using values in `.activeloom-config.yml` — change the substitution values, not the generated file)
-
-This file (`agent-loop-instructions.md`) is bootstrapped via `create_if_missing: true` and is **not** overwritten by subsequent syncs — local customizations here are safe.
-
-If your issue requires changing any of the synced surfaces above, **stop and post a comment on the issue** explaining the change belongs upstream. Don't edit the consumer copy — it'll be reverted on the next sync.
+The files under `.claude/` and `.github/copilot-instructions.md` were copied from `loomantix/activeloom`. This repo no longer syncs from it, so they stay at the last copied version until someone updates them by hand. Shared changes still belong upstream.
 
 ## Filesystem hygiene
 
@@ -70,7 +51,7 @@ If you discover any of these mid-issue, **stop, comment on the issue with what y
 - The issue requires touching another repository (cross-repo coordination).
 - The issue has open policy questions — re-read the body; if it asks "should we A or B?" or "decision needed," that's a human call.
 - The issue requires deleting org-level secrets, modifying branch protection, or installing GitHub Apps — these have organization-wide blast radius and need human verification.
-- Acceptance criteria can't be satisfied without changing the synced surfaces listed above.
+- Acceptance criteria can't be satisfied without changing the vendored agent files above.
 
 ## Pre-push review (if these skills are available)
 
