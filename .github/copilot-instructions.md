@@ -99,14 +99,6 @@ Common mistakes to flag:
 _When in doubt, prefer citing a rule from `CLAUDE.md` or a path-specific file in `.github/instructions/` over inventing new guidance._
 
 <!--
-This file is generated from the upstream repo's
-`.github/copilot-instructions.md.template` by the sync mechanism. Edits made
-here in a consumer repo will be overwritten on the next sync.
-
-To customize per-repo content, update `.activeloom-config.yml` in this repo with the
-substitutions for: PROJECT_NAME, PROJECT_OVERVIEW, CANONICAL_DOCS, STACK_TABLE,
-CODE_RULES, DOMAIN_RULES, REVIEW_FOCUS, WHAT_NOT_TO_SUGGEST_EXTRA.
-
-To improve the shared skeleton (anything outside the placeholders), edit the
-template upstream.
+This file was generated from the `.github/copilot-instructions.md.template` in
+`loomantix/activeloom`. This repo no longer syncs from it: edit this file directly.
 -->
